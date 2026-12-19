@@ -1,0 +1,25 @@
+name: Keep backup schedule enabled
+
+# GitHub disables scheduled workflows in public repositories after 60 days without activity.
+# This runs monthly and re-enables the nightly backup workflow via the GitHub API, so backups never silently stop.
+
+on:
+  schedule:
+    - cron: "17 3 1,15 * *" # 1st and 15th of every month
+  workflow_dispatch: {}
+
+permissions:
+  actions: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Re-enable workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/backup.yml/enable"
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/keepalive.yml/enable"
+          echo "Backup and keep-alive workflows are enabled." >> "$GITHUB_STEP_SUMMARY"

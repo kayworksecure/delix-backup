@@ -1,0 +1,102 @@
+name: Nightly database backup
+
+# DELIX shop: nightly encrypted database backup (PRD L114, L122-L123).
+# Neon (database) -> pg_dump -> age encryption (owner's public key) -> Backblaze B2 (separate company).
+# This repository is public ONLY to get unlimited free GitHub Actions minutes. It contains no app code and no data.
+# Secrets are GitHub encrypted secrets; backups are encrypted before upload; the B2 key is write-only for one bucket.
+# Bucket protections: private, server-side encryption, 30-day Object Lock (compliance), lifecycle daily/ 35 d, monthly/ ~13 months.
+# Source of truth: kayworksecure/Delix (private) -> ops/backup-public/
+
+on:
+  schedule:
+    - cron: "0 1 * * *" # 01:00 UTC = 02:00 in Lagos
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: database-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AGE_VERSION: v1.4.0
+      AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+      B2_CLI_VERSION: 5.0.4
+    steps:
+      - name: Check required secrets are set
+        env:
+          DATABASE_URL_DIRECT: ${{ secrets.DATABASE_URL_DIRECT }}
+          B2_APPLICATION_KEY_ID: ${{ secrets.B2_APPLICATION_KEY_ID }}
+          B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          B2_BUCKET: ${{ secrets.B2_BUCKET }}
+        run: |
+          missing=0
+          for v in DATABASE_URL_DIRECT B2_APPLICATION_KEY_ID B2_APPLICATION_KEY B2_BUCKET; do
+            if [ -z "${!v}" ]; then echo "::error::Missing repository secret $v"; missing=1; fi
+          done
+          exit $missing
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install PostgreSQL 18 client (official PGDG repository)
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-18
+          /usr/lib/postgresql/18/bin/pg_dump --version
+
+      - name: Install age (pinned version, checksum verified)
+        run: |
+          curl -fsSL -o age.tgz "https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/age-${AGE_VERSION}-linux-amd64.tar.gz"
+          echo "${AGE_SHA256}  age.tgz" | sha256sum -c -
+          tar -xzf age.tgz
+          sudo install age/age /usr/local/bin/age
+          age --version
+
+      - name: Install Backblaze B2 CLI (pinned version)
+        run: |
+          pipx install "b2==${B2_CLI_VERSION}"
+          b2 version
+
+      - name: Dump, encrypt and upload
+        env:
+          DATABASE_URL_DIRECT: ${{ secrets.DATABASE_URL_DIRECT }}
+          B2_APPLICATION_KEY_ID: ${{ secrets.B2_APPLICATION_KEY_ID }}
+          B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          B2_BUCKET: ${{ secrets.B2_BUCKET }}
+        run: |
+          set -euo pipefail
+          ts="$(date -u +%Y-%m-%dT%H%MZ)"
+          file="delix-${ts}.dump.age"
+
+          # Custom-format dump piped straight into encryption: the unencrypted dump never touches the disk.
+          /usr/lib/postgresql/18/bin/pg_dump --format=custom --no-owner --no-privileges "$DATABASE_URL_DIRECT" \
+            | age --encrypt -R age-recipient.txt -o "$file"
+
+          size="$(stat -c%s "$file")"
+          sha="$(sha256sum "$file" | cut -d' ' -f1)"
+          if [ "$size" -lt 200 ]; then echo "::error::Backup file is suspiciously small ($size bytes)"; exit 1; fi
+
+          b2 file upload --no-progress "$B2_BUCKET" "$file" "daily/${file}" > /dev/null
+          kept="daily/"
+          if [ "$(date -u +%d)" = "01" ]; then
+            b2 file upload --no-progress "$B2_BUCKET" "$file" "monthly/${file}" > /dev/null
+            kept="daily/ + monthly/"
+          fi
+
+          {
+            echo "### Backup uploaded"
+            echo "| File | Size | SHA-256 | Stored in |"
+            echo "| --- | --- | --- | --- |"
+            echo "| \`${file}\` | ${size} bytes | \`${sha}\` | ${kept} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$file"
