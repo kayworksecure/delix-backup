@@ -75,6 +75,11 @@ jobs:
           B2_BUCKET: ${{ secrets.B2_BUCKET }}
         run: |
           set -euo pipefail
+          # Keys, bucket names and URLs never contain whitespace: strip any stray spaces/line breaks from copy-paste.
+          export B2_APPLICATION_KEY_ID="$(printf '%s' "$B2_APPLICATION_KEY_ID" | tr -d '[:space:]')"
+          export B2_APPLICATION_KEY="$(printf '%s' "$B2_APPLICATION_KEY" | tr -d '[:space:]')"
+          B2_BUCKET="$(printf '%s' "$B2_BUCKET" | tr -d '[:space:]')"
+          DATABASE_URL_DIRECT="$(printf '%s' "$DATABASE_URL_DIRECT" | tr -d '[:space:]')"
           ts="$(date -u +%Y-%m-%dT%H%MZ)"
           file="delix-${ts}.dump.age"
 
